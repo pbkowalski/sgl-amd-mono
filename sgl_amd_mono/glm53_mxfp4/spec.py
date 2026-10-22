@@ -3,7 +3,7 @@
 gfx950: the vLLM MonoKernel of vllm-project/vllm#60831 behind SGLang's monokernel
 interface (RFC sgl-project/sglang#43949).
 
-Every covered layer is one persistent launch for the whole decoder layer
+Every decoder layer is one persistent launch for the whole decoder layer
 (``gfx950/kernel.py``): the input norm, q_a and kv_a, the q and kv norms, the FP8
 MLA cache write, q_b, the indexer and its exact top-2048 on the layers that run
 it, the sparse MLA over the FP8 cache, W_UV and o_proj with the attention TP
@@ -11,12 +11,11 @@ all-reduce, the post-attention norm, the router, the shared and routed MXFP4
 experts with their inputs quantized to MXFP8, and the MoE TP all-reduce.
 
 The forward is ``DeepseekV2ForCausalLM.forward`` for a routed decode step, as in
-``sgl_amd_mono.glm53.spec``: SGLang's embedding, dense layers 0 to 2, final norm
-and logits processor run around the launches of the 75 MoE layers. Layer 3 is
-the first covered layer. It takes the stream layer 2 wrote and, being a layer
-that reuses the previous top-k, layer 2's indices. A pad row (SGLang's padding
-slot 0, or a row of the kernel width past the step) writes no cache and attends
-no key.
+``sgl_amd_mono.glm53.spec``: SGLang's embedding, final norm and logits processor
+run around the 78 launches. The first three dense MLPs are represented as six
+expert-width slices whose outputs are summed by the kernel. A pad row (SGLang's
+padding slot 0, or a row of the kernel width past the step) writes no cache and
+attends no key.
 
 The kernels read the experts and SGLang's caches in place. ``gfx950/weights.py``
 lists the copies made at build. The caches need no copy and no change of
@@ -51,10 +50,7 @@ logger = logging.getLogger(__name__)
 WIDTHS = (2, 4, 8)
 ROWS = tuple(range(1, max(WIDTHS) + 1))
 TP_SIZES = (4, 8)
-# The most rows a step runs on the kernels at a TP size. At TP4 on MI355X the
-# 8-row launch decodes at 12.4 ms a token against 11.6 ms for SGLang's own
-# forward (1024 input tokens, 2026-10-21), so wider steps at TP4 run SGLang's
-# forward. TP8 is not measured and keeps every width.
+# The most rows a step runs on the kernels at a TP size.
 TP_MAX_ROWS = {4: 4}
 # One workgroup per CU, all resident at once.
 BLOCKS = 256
@@ -66,6 +62,7 @@ KV_ROW = 512 + 64
 # vLLM bounds every mailbox wait at 20,000,000 re-polls, about 4 s, so one
 # second is about 5,000,000 re-polls.
 POLLS_PER_SECOND = 5_000_000
+MAX_DENSE_SLICES = 9
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -167,8 +164,25 @@ def width(rows: int) -> int:
 
 
 def covered_layers(config) -> list[int]:
-    """The MoE layers. SGLang runs the dense layers 0 to 2 on its own path."""
-    return list(range(config.first_k_dense_replace, config.num_hidden_layers))
+    """Every decoder layer; the kernel represents dense MLPs as expert slices."""
+    return list(range(config.num_hidden_layers))
+
+
+def dense_slices(config) -> int:
+    dense = getattr(config, "intermediate_size", None)
+    expert = getattr(config, "moe_intermediate_size", None)
+    if not isinstance(dense, int) or not isinstance(expert, int) or expert <= 0:
+        raise ValueError("needs positive intermediate_size and moe_intermediate_size")
+    if dense % expert:
+        raise ValueError(
+            f"intermediate_size {dense} is not a multiple of moe_intermediate_size {expert}"
+        )
+    slices = dense // expert
+    if not 0 < slices <= MAX_DENSE_SLICES:
+        raise ValueError(
+            f"dense MLP needs 1 to {MAX_DENSE_SLICES} expert-width slices, got {slices}"
+        )
+    return slices
 
 
 def is_quark_mxfp4(hf_config) -> bool:
@@ -228,6 +242,10 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
         )
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
+    try:
+        dense_slices(hf_config)
+    except ValueError as error:
+        reasons.append(str(error))
     return reasons
 
 
@@ -251,9 +269,10 @@ def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     rotated, plain, bad_scale = [], [], []
     for i in covered:
         layer = model.model.layers[i]
-        why = experts_reason(layer.mlp, inter)
-        if why is not None:
-            reasons.append(f"layer {i}: {why}")
+        if i >= hf_config.first_k_dense_replace:
+            why = experts_reason(layer.mlp, inter)
+            if why is not None:
+                reasons.append(f"layer {i}: {why}")
         attn = layer.self_attn
         k_scale = getattr(attn.attn_mqa, "k_scale_float", None)
         if k_scale not in (None, 1.0):
@@ -276,11 +295,9 @@ def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             "reads the 64-token preshuffled pages"
         )
     first = model.model.layers[covered[0]]
-    prev = model.model.layers[covered[0] - 1]
-    if first.self_attn.indexer is None and prev.self_attn.indexer is None:
+    if first.self_attn.indexer is None:
         reasons.append(
-            f"layer {covered[0]} reuses the top-k of layer {covered[0] - 1}, which "
-            "does not compute it"
+            f"layer {covered[0]} does not compute the first top-k of the decode step"
         )
     return reasons
 
@@ -289,9 +306,16 @@ class _Layer:
     """One covered layer: its module, its weights, its ordinal among the layers of
     its kind (indexer or shared top-k) and its op per kernel width."""
 
-    def __init__(self, i: int, module, weights, index: bool):
-        self.i, self.module, self.w, self.index = i, module, weights, index
-        self.kind = "index" if index else "shared"
+    def __init__(self, i: int, module, weights, index: bool, dense: bool):
+        self.i, self.module, self.w, self.index, self.dense = (
+            i,
+            module,
+            weights,
+            index,
+            dense,
+        )
+        prefix = "dense" if dense else "moe"
+        self.kind = f"{prefix}_{'index' if index else 'shared'}"
         self.ordinal = 0
         self.ops: dict = {}  # width -> Glm5MonoKernel
         self.caches = None  # (kv [slots, 576] fp8, index [pages, 64, 132] uint8)
@@ -431,8 +455,11 @@ class _Built:
         W = width(S)
         step = self._step(plan, positions, forward_batch, S, W)
         if L.i == self.first:
-            # Layer 2's output still owes its residual add to the next input norm.
-            h = take_output(fold(hidden, forward_batch), forward_batch)
+            h = (
+                take_output(hidden, forward_batch)
+                if self.first == 0
+                else take_output(fold(hidden, forward_batch), forward_batch)
+            )
             if S < W:
                 pad = self.pad_h[W]
                 pad[:S].copy_(h)
@@ -596,8 +623,15 @@ def build(model, hf_config, ctx) -> _Built:
         i: _Layer(
             i,
             m,
-            layer_weights(m, rank, tp, with_indexer=m.self_attn.indexer is not None),
+            layer_weights(
+                m,
+                rank,
+                tp,
+                with_indexer=m.self_attn.indexer is not None,
+                dense=i < hf_config.first_k_dense_replace,
+            ),
             index=m.self_attn.indexer is not None,
+            dense=i < hf_config.first_k_dense_replace,
         )
         for i, m in modules.items()
     }
@@ -629,8 +663,8 @@ def build(model, hf_config, ctx) -> _Built:
             f"kernels, and this server's decode graphs route {sorted(ctx.widths)}"
         )
     kinds = {
-        "index": [i for i in covered if layers[i].index],
-        "shared": [i for i in covered if not layers[i].index],
+        kind: [i for i in covered if layers[i].kind == kind]
+        for kind in sorted({layers[i].kind for i in covered})
     }
     for ids in kinds.values():
         for n, i in enumerate(ids):
@@ -686,6 +720,7 @@ def build(model, hf_config, ctx) -> _Built:
                     prepared_weights=prepared[i],
                     runtime=runtimes.get((w, kind)),
                     native_fp4_mfma=True,
+                    dense_experts=L.w.physical_experts if L.dense else 0,
                     poll_limit=poll_limit,
                     poll_early_out=False,
                     **(index_options if L.index else {}),
@@ -721,7 +756,7 @@ def build(model, hf_config, ctx) -> _Built:
         "the indexer, widths %s, index-key Hadamard %s, poll limit %d",
         min(covered),
         max(covered),
-        len(kinds["index"]),
+        sum(layer.index for layer in layers.values()),
         widths,
         "on" if index_hadamard else "off",
         poll_limit,

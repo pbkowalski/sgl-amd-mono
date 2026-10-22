@@ -33,7 +33,7 @@ from .config import (
     glm5_tp_config,
 )
 from .layout import INDEX_DIM, INDEX_HEADS
-from .storage import LayerWeights, _unshuffle_linear_weight
+from .storage import LayerWeights, _unshuffle_linear_weight, pack_dense_mlp
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -272,7 +272,49 @@ def moe_weights(moe, inter: int) -> dict:
     }
 
 
-def layer_weights(layer, rank: int, tp: int, with_indexer: bool) -> LayerWeights:
+def _mxfp4_rows(linear) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row-major MXFP4 linear and its row-major E8M0 scales."""
+    weight = linear.weight.detach().view(torch.uint8)
+    rows, half_k = weight.shape
+    scale = getattr(linear, "weight_scale", None)
+    if scale is None:
+        raise ValueError("needs an MXFP4 dense linear with weight_scale")
+    scale = scale.detach().view(torch.uint8)
+    expected = (rows, half_k * 2 // 32)
+    if tuple(scale.shape) == expected:
+        row_scale = scale.contiguous()
+    elif tuple(scale.shape) == expected[::-1]:
+        row_scale = scale.T.contiguous()
+    else:
+        raise ValueError(
+            "needs row-major MXFP4 dense scales: "
+            f"weight {tuple(weight.shape)}, scale {tuple(scale.shape)}, "
+            f"expected {expected} or {expected[::-1]}"
+        )
+    return weight.contiguous(), row_scale
+
+
+def dense_mlp_weights(mlp, inter: int) -> tuple[dict[str, torch.Tensor], int]:
+    """Pack one dense GLM MLP as expert-width slices for the MonoKernel."""
+    gate_up = _mxfp4_rows(mlp.gate_up_proj)
+    rows = gate_up[0].shape[0]
+    if rows % (2 * inter):
+        raise ValueError(
+            f"dense gate/up has {rows} rows, not a multiple of {2 * inter}"
+        )
+    slices = rows // (2 * inter)
+    if not 0 < slices <= 9:
+        raise ValueError(f"dense MLP needs 1 to 9 expert-width slices, got {slices}")
+    tensors = pack_dense_mlp(*gate_up, *_mxfp4_rows(mlp.down_proj), slices)
+    device = gate_up[0].device
+    tensors["w_r"] = torch.zeros(16, HIDDEN, dtype=torch.bfloat16, device=device)
+    tensors["bias"] = torch.zeros(N_EXPERTS, dtype=torch.float32, device=device)
+    return tensors, slices
+
+
+def layer_weights(
+    layer, rank: int, tp: int, with_indexer: bool, *, dense: bool = False
+) -> LayerWeights:
     """One covered layer's tensors, in the names of the vLLM kernel."""
     cfg = glm5_tp_config(tp)
     attn = layer.self_attn
@@ -304,7 +346,12 @@ def layer_weights(layer, rank: int, tp: int, with_indexer: bool) -> LayerWeights
         tensors["w_uv"],
         tensors["s_uv"],
     ) = uk_uv(attn, heads)
-    tensors.update(moe_weights(layer.mlp, cfg.inter))
+    mlp, physical_experts = (
+        dense_mlp_weights(layer.mlp, cfg.inter)
+        if dense
+        else (moe_weights(layer.mlp, cfg.inter), PHYSICAL_EXPERTS)
+    )
+    tensors.update(mlp)
     if with_indexer:
         tensors.update(indexer_weights(attn))
     return LayerWeights(
@@ -315,5 +362,5 @@ def layer_weights(layer, rank: int, tp: int, with_indexer: bool) -> LayerWeights
         tp,
         mxfp4_weight_layout=Mxfp4WeightLayout.ATOM,
         mxfp4_scale_layout=Mxfp4ScaleLayout.ATOM,
-        physical_experts=PHYSICAL_EXPERTS,
+        physical_experts=physical_experts,
     )

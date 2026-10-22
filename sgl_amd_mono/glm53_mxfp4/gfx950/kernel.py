@@ -565,6 +565,12 @@ def build_glm5_monokernel(
         def index_request(s):
             return fx.Int32(bo.buffer_load(_rsrc(req_ids), s, vec_width=1, dtype=T.i32))
 
+        all_index_rows_dense = index_bound(0) <= topk
+        for dense_s in range_constexpr(1, S):
+            all_index_rows_dense = all_index_rows_dense & (
+                index_bound(dense_s) <= topk
+            )
+
         def index_block(req, key):
             return fx.Int32(
                 bo.buffer_load(
@@ -1926,36 +1932,37 @@ def build_glm5_monokernel(
             stamp("q_b", t, 4)
 
             if const_expr(with_indexer):
-                # Reuse this CTA's normalized q_lora tile for one index-query
-                # row tile.  Complementary CTAs compute the remaining half below.
-                iq_t = t
-                stamp("index_q", iq_t, 0)
+                if not all_index_rows_dense:
+                    # Reuse this CTA's normalized q_lora tile for one index-query
+                    # row tile. Complementary CTAs compute the remaining half below.
+                    iq_t = t
+                    stamp("index_q", iq_t, 0)
 
-                def u_index_q(c):
-                    kc = (wave * QB_UNITS + c) * 2
-                    return unit_fp8x2(
-                        r_wiq,
-                        r_siq,
-                        iq_t,
-                        kc,
-                        QB_NKC,
-                        Q_LORA,
-                        (n_sel() * Q_LORA + kc * 64) // 2,
-                    )
+                    def u_index_q(c):
+                        kc = (wave * QB_UNITS + c) * 2
+                        return unit_fp8x2(
+                            r_wiq,
+                            r_siq,
+                            iq_t,
+                            kc,
+                            QB_NKC,
+                            Q_LORA,
+                            (n_sel() * Q_LORA + kc * 64) // 2,
+                        )
 
-                iq_acc = run_units(u_index_q, QB_UNITS, QB_UNITS)
-                reduce_rows(1, iq_acc, emit_out(INDEX_TILE))
-                stamp("index_q", iq_t, 3)
-                gpu.barrier()
-                if tid < S * INDEX_TILE // 4:
-                    s = tid // (INDEX_TILE // 4)
-                    r = (tid % (INDEX_TILE // 4)) * 4
-                    put_bf(
-                        mb("index_q"),
-                        s * INDEX_Q_ROWS + iq_t * INDEX_TILE + r,
-                        [lds_ld(outs, s * INDEX_TILE + r + j) for j in range(4)],
-                    )
-                stamp("index_q", iq_t, 4)
+                    iq_acc = run_units(u_index_q, QB_UNITS, QB_UNITS)
+                    reduce_rows(1, iq_acc, emit_out(INDEX_TILE))
+                    stamp("index_q", iq_t, 3)
+                    gpu.barrier()
+                    if tid < S * INDEX_TILE // 4:
+                        s = tid // (INDEX_TILE // 4)
+                        r = (tid % (INDEX_TILE // 4)) * 4
+                        put_bf(
+                            mb("index_q"),
+                            s * INDEX_Q_ROWS + iq_t * INDEX_TILE + r,
+                            [lds_ld(outs, s * INDEX_TILE + r + j) for j in range(4)],
+                        )
+                    stamp("index_q", iq_t, 4)
 
         if const_expr(with_indexer):
             # The 128 CTAs without q_b work produce the other 128 index-query
@@ -1963,44 +1970,45 @@ def build_glm5_monokernel(
             # from the q_b CTAs' serialized critical path.
             N_INDEX_Q_EXTRA = INDEX_Q_ROWS // INDEX_TILE - N_QB
             for tt in range(start("index_q"), N_INDEX_Q_EXTRA, G):
-                tt = fx.Int32(tt)
-                iq_t = N_QB + tt
-                stamp("index_q", iq_t, 0)
+                if not all_index_rows_dense:
+                    tt = fx.Int32(tt)
+                    iq_t = N_QB + tt
+                    stamp("index_q", iq_t, 0)
 
-                def u_index_q_extra(c):
-                    kc = (wave * QB_UNITS + c) * 2
-                    return unit_fp8x2(
-                        r_wiq,
-                        r_siq,
-                        iq_t,
-                        kc,
-                        QB_NKC,
-                        Q_LORA,
-                        (n_sel() * Q_LORA + kc * 64) // 2,
-                    )
+                    def u_index_q_extra(c):
+                        kc = (wave * QB_UNITS + c) * 2
+                        return unit_fp8x2(
+                            r_wiq,
+                            r_siq,
+                            iq_t,
+                            kc,
+                            QB_NKC,
+                            Q_LORA,
+                            (n_sel() * Q_LORA + kc * 64) // 2,
+                        )
 
-                pre = [u_index_q_extra(c) for c in range(QB_UNITS)]
-                hint_wait(
-                    S,
-                    lambda s: (mb("q_an"), (s * Q_LORA + Q_LORA - 2) // 2),
-                    mark=("index_q", iq_t),
-                )
-                stage_x_pairs("q_an", S * Q_LORA, lambda k: k)
-                stamp("index_q", iq_t, 2)
-                gpu.barrier()
-                iq_acc = run_units(u_index_q_extra, QB_UNITS, QB_UNITS, pre)
-                reduce_rows(1, iq_acc, emit_out(INDEX_TILE))
-                stamp("index_q", iq_t, 3)
-                gpu.barrier()
-                if tid < S * INDEX_TILE // 4:
-                    s = tid // (INDEX_TILE // 4)
-                    r = (tid % (INDEX_TILE // 4)) * 4
-                    put_bf(
-                        mb("index_q"),
-                        s * INDEX_Q_ROWS + iq_t * INDEX_TILE + r,
-                        [lds_ld(outs, s * INDEX_TILE + r + j) for j in range(4)],
+                    pre = [u_index_q_extra(c) for c in range(QB_UNITS)]
+                    hint_wait(
+                        S,
+                        lambda s: (mb("q_an"), (s * Q_LORA + Q_LORA - 2) // 2),
+                        mark=("index_q", iq_t),
                     )
-                stamp("index_q", iq_t, 4)
+                    stage_x_pairs("q_an", S * Q_LORA, lambda k: k)
+                    stamp("index_q", iq_t, 2)
+                    gpu.barrier()
+                    iq_acc = run_units(u_index_q_extra, QB_UNITS, QB_UNITS, pre)
+                    reduce_rows(1, iq_acc, emit_out(INDEX_TILE))
+                    stamp("index_q", iq_t, 3)
+                    gpu.barrier()
+                    if tid < S * INDEX_TILE // 4:
+                        s = tid // (INDEX_TILE // 4)
+                        r = (tid % (INDEX_TILE // 4)) * 4
+                        put_bf(
+                            mb("index_q"),
+                            s * INDEX_Q_ROWS + iq_t * INDEX_TILE + r,
+                            [lds_ld(outs, s * INDEX_TILE + r + j) for j in range(4)],
+                        )
+                    stamp("index_q", iq_t, 4)
 
         # ==================================== 4. absorbed query: q_lat = W_UK^T q_nope
         # 8 row groups (128 latent rows of one head) x 3 chunks: one row group per wave
@@ -2087,7 +2095,10 @@ def build_glm5_monokernel(
                 bound = index_bound(s)
                 req = index_request(s)
                 pos = bound - 1
-                n_tiles = (bound + INDEX_KEYS_PER_TASK - 1) // INDEX_KEYS_PER_TASK
+                n_tiles = (bound > topk).select(
+                    (bound + INDEX_KEYS_PER_TASK - 1) // INDEX_KEYS_PER_TASK,
+                    fx.Int32(0),
+                )
                 first_cta = (101 + s * (G // S)) % G
                 first_tile = (bid + (G - first_cta)) & (G - 1)
                 # The row's rotated query and head weights stay in LDS for all
@@ -2227,6 +2238,14 @@ def build_glm5_monokernel(
                     bo.buffer_store(
                         slot, r_out_indices, out_begin + p, cache_modifier=CM_DEV
                     )
+
+                if bound <= topk:
+                    for dense_batch in range_constexpr(
+                        (topk + THREADS - 1) // THREADS
+                    ):
+                        dense_i = tid + dense_batch * THREADS
+                        if dense_i < bound:
+                            publish(dense_i, dense_i)
 
                 def poll_keys(items):
                     vals = poll(
@@ -2507,7 +2526,7 @@ def build_glm5_monokernel(
                         )
                     publish_all()
 
-                if bound > 0:
+                if bound > topk:
                     clear_hist()
                     for chunk in range(fx.Int32(0), n_chunks, fx.Int32(1)):
                         items = chunk_items(fx.Int32(chunk))

@@ -38,6 +38,7 @@ def _hf(quantization_config):
         **HF_CONFIG,
         num_hidden_layers=78,
         first_k_dense_replace=3,
+        intermediate_size=12288,
         moe_layer_freq=1,
         quantization_config=quantization_config,
         rope_parameters={"rope_theta": 8000000, "rope_type": "default"},
@@ -96,10 +97,18 @@ def test_a_quark_checkpoint_without_block_fp8_attention_is_refused():
     assert "block FP8" in text
 
 
-def test_the_mxfp4_forward_covers_the_moe_layers_at_the_next_width():
-    assert mxfp4.covered_layers(MXFP4) == list(range(3, 78))
+def test_the_mxfp4_forward_covers_every_layer_at_the_next_width():
+    assert mxfp4.covered_layers(MXFP4) == list(range(78))
+    assert mxfp4.dense_slices(MXFP4) == 6
     # a one-row launch never completes on gfx950, so one row runs at width 2
     assert [mxfp4.width(r) for r in mxfp4.ROWS] == [2, 2, 4, 4, 8, 8, 8, 8]
+
+
+def test_a_dense_mlp_too_wide_for_the_kernel_is_refused():
+    config = _hf(QUARK)
+    config.intermediate_size = 20480
+    text = " ".join(mxfp4.config_disable_reasons(_server("fp8_e4m3"), config))
+    assert "expert-width slices" in text
 
 
 class _Lm:
