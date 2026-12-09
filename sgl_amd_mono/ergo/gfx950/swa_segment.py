@@ -147,9 +147,26 @@ W_X, W_KV_QKV, W_Q_QKV, W_Q_KV, W_O, W_N_O, W_F_N, W_O_KV, W_XR, W_M = (
     S_SEL,
 ) = range(1, 16)
 FRONT_THREADS = THREADS  # the MoE front's items run on the whole workgroup
-FRONT_PRE = 4  # the launch's own front: K splits (of 8) a head workgroup issues before its block norm, the rest after it
 X_COPIES = 1  # copies of the block norm's FFN input rows: workgroup w's front reads copy w % X_COPIES
 X_STRIDE = MAX_BS * L_EXT * HID * 2  # bytes between copies
+
+
+def _front_pre():
+    value = os.getenv("SGLANG_ERGO_FRONT_PRE", "4")
+    try:
+        value = int(value)
+    except ValueError:
+        raise ValueError(
+            f"SGLANG_ERGO_FRONT_PRE must be an integer from 0 to {SPLITS}"
+        ) from None
+    if not 0 <= value <= SPLITS:
+        raise ValueError(
+            f"SGLANG_ERGO_FRONT_PRE must be an integer from 0 to {SPLITS}"
+        )
+    return value
+
+
+FRONT_PRE = _front_pre()
 
 
 def _bool_env(name):

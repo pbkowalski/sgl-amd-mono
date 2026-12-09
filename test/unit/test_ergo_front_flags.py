@@ -1,6 +1,22 @@
 import pytest
 
-from sgl_amd_mono.ergo.gfx950.swa_segment import _bool_env
+from sgl_amd_mono.ergo.gfx950.swa_segment import _bool_env, _front_pre
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, 4), ("0", 0), ("8", 8)])
+def test_front_pre(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("SGLANG_ERGO_FRONT_PRE", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_ERGO_FRONT_PRE", value)
+    assert _front_pre() == expected
+
+
+@pytest.mark.parametrize("value", ["x", "-1", "9"])
+def test_front_pre_rejects_invalid_value(monkeypatch, value):
+    monkeypatch.setenv("SGLANG_ERGO_FRONT_PRE", value)
+    with pytest.raises(ValueError, match="must be an integer from 0 to 8"):
+        _front_pre()
 
 
 def test_front_flag_default(monkeypatch):
