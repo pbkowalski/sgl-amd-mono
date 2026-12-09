@@ -150,8 +150,17 @@ FRONT_THREADS = THREADS  # the MoE front's items run on the whole workgroup
 FRONT_PRE = 4  # the launch's own front: K splits (of 8) a head workgroup issues before its block norm, the rest after it
 X_COPIES = 1  # copies of the block norm's FFN input rows: workgroup w's front reads copy w % X_COPIES
 X_STRIDE = MAX_BS * L_EXT * HID * 2  # bytes between copies
-HEAD_FRONT = False  # whole shared items: the head workgroups take front items too (one item a workgroup)
-WARM_FRONT = False  # whole shared items: an O workgroup pulls its front items' weights into the caches while it waits
+
+
+def _bool_env(name):
+    value = os.getenv(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+HEAD_FRONT = _bool_env("SGLANG_ERGO_HEAD_FRONT")
+WARM_FRONT = _bool_env("SGLANG_ERGO_WARM_FRONT")
 WARM_BATCH = (
     8  # 16-byte warm loads a lane issues before it folds them (registers: 4 a load)
 )
