@@ -2264,9 +2264,20 @@ def _resolved_qkv_at(qkv_at):
     return value
 
 
+def _resolved_ahead(ahead):
+    value = (
+        os.getenv("SGLANG_ERGO_VERIFY_AHEAD", "1")
+        if ahead is None
+        else ("1" if ahead else "0")
+    )
+    if value not in ("0", "1"):
+        raise ValueError(f"SGLANG_ERGO_VERIFY_AHEAD must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
 def ergo_lowb_swa_segment(
     x, wqkv, wo, q_weight, k_weight, eps, *, k_cache, v_cache, cache_loc, positions, cos_sin_cache, kv_indptr,
-    kv_indices, sm_scale, ahead=True, prof="none", prof_buf=None, aux=None, state=None, layer=0, front=None, tail=None,
+    kv_indices, sm_scale, ahead=None, prof="none", prof_buf=None, aux=None, state=None, layer=0, front=None, tail=None,
     moe=None, ar=None, qkv_depth=None, qkv_at=None,
 ):  # fmt: skip
     """q, k, v (bf16), the attention output [T, 2048] and the O projection [T, 8192] of 1 or 2 requests of 7 rows
@@ -2314,6 +2325,7 @@ def ergo_lowb_swa_segment(
     there (128 VGPRs a lane), so no weight load follows the x wait. ``qkv_at``: where those steps are issued,
     ``"route_sum"`` before the MoE stages' route sum (without the MoE stages: at the x wait) or ``"wait"`` at the x
     wait."""
+    ahead = _resolved_ahead(ahead)
     qkv_depth = _resolved_qkv_depth(qkv_depth)
     qkv_at = _resolved_qkv_at(qkv_at)
     rows = x.shape[0]

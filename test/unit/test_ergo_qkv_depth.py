@@ -2,9 +2,24 @@ import pytest
 
 from sgl_amd_mono.ergo.gfx950.swa_segment import (
     DEPTH,
+    _resolved_ahead,
     _resolved_qkv_at,
     _resolved_qkv_depth,
 )
+
+
+def test_ahead_default_and_override(monkeypatch):
+    monkeypatch.delenv("SGLANG_ERGO_VERIFY_AHEAD", raising=False)
+    assert _resolved_ahead(None) is True
+    monkeypatch.setenv("SGLANG_ERGO_VERIFY_AHEAD", "0")
+    assert _resolved_ahead(None) is False
+    assert _resolved_ahead(True) is True
+
+
+def test_ahead_rejects_invalid_value(monkeypatch):
+    monkeypatch.setenv("SGLANG_ERGO_VERIFY_AHEAD", "false")
+    with pytest.raises(ValueError, match="must be 0 or 1"):
+        _resolved_ahead(None)
 
 
 def test_qkv_at_default_and_override(monkeypatch):
