@@ -2251,10 +2251,23 @@ def _resolved_qkv_depth(qkv_depth):
     return depth
 
 
+def _resolved_qkv_at(qkv_at):
+    value = (
+        os.getenv("SGLANG_ERGO_VERIFY_QKV_AT", "route_sum")
+        if qkv_at is None
+        else qkv_at
+    )
+    if value not in ("route_sum", "wait"):
+        raise ValueError(
+            f"SGLANG_ERGO_VERIFY_QKV_AT must be route_sum or wait, got {value!r}"
+        )
+    return value
+
+
 def ergo_lowb_swa_segment(
     x, wqkv, wo, q_weight, k_weight, eps, *, k_cache, v_cache, cache_loc, positions, cos_sin_cache, kv_indptr,
     kv_indices, sm_scale, ahead=True, prof="none", prof_buf=None, aux=None, state=None, layer=0, front=None, tail=None,
-    moe=None, ar=None, qkv_depth=None, qkv_at="route_sum",
+    moe=None, ar=None, qkv_depth=None, qkv_at=None,
 ):  # fmt: skip
     """q, k, v (bf16), the attention output [T, 2048] and the O projection [T, 8192] of 1 or 2 requests of 7 rows
     (T = 7 bs), K/V stored as E4M3 at the cache rows ``cache_loc``; ``kv_indices``: each request's 511 window keys'
@@ -2302,6 +2315,7 @@ def ergo_lowb_swa_segment(
     ``"route_sum"`` before the MoE stages' route sum (without the MoE stages: at the x wait) or ``"wait"`` at the x
     wait."""
     qkv_depth = _resolved_qkv_depth(qkv_depth)
+    qkv_at = _resolved_qkv_at(qkv_at)
     rows = x.shape[0]
     bs = kv_indptr.numel() - 1
     assert (
