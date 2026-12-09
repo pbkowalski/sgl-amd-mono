@@ -1,6 +1,24 @@
 import pytest
 
-from sgl_amd_mono.ergo.gfx950.swa_segment import _bool_env, _front_pre
+from sgl_amd_mono.ergo.gfx950.swa_segment import _bool_env, _front_pre, _x_copies
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, 1), ("1", 1), ("2", 2), ("4", 4), ("8", 8)]
+)
+def test_x_copies(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("SGLANG_ERGO_X_COPIES", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_ERGO_X_COPIES", value)
+    assert _x_copies() == expected
+
+
+@pytest.mark.parametrize("value", ["x", "0", "3", "16"])
+def test_x_copies_rejects_invalid_value(monkeypatch, value):
+    monkeypatch.setenv("SGLANG_ERGO_X_COPIES", value)
+    with pytest.raises(ValueError, match="must be one of 1, 2, 4, or 8"):
+        _x_copies()
 
 
 @pytest.mark.parametrize(("value", "expected"), [(None, 4), ("0", 0), ("8", 8)])

@@ -147,8 +147,21 @@ W_X, W_KV_QKV, W_Q_QKV, W_Q_KV, W_O, W_N_O, W_F_N, W_O_KV, W_XR, W_M = (
     S_SEL,
 ) = range(1, 16)
 FRONT_THREADS = THREADS  # the MoE front's items run on the whole workgroup
-X_COPIES = 1  # copies of the block norm's FFN input rows: workgroup w's front reads copy w % X_COPIES
 X_STRIDE = MAX_BS * L_EXT * HID * 2  # bytes between copies
+
+
+def _x_copies():
+    value = os.getenv("SGLANG_ERGO_X_COPIES", "1")
+    try:
+        value = int(value)
+    except ValueError:
+        raise ValueError("SGLANG_ERGO_X_COPIES must be one of 1, 2, 4, or 8") from None
+    if value not in (1, 2, 4, 8):
+        raise ValueError("SGLANG_ERGO_X_COPIES must be one of 1, 2, 4, or 8")
+    return value
+
+
+X_COPIES = _x_copies()
 
 
 def _front_pre():
