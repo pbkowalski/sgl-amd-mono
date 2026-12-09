@@ -38,6 +38,7 @@ wait edges.
 """
 
 import functools
+import os
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -102,7 +103,24 @@ MAX_BS = 8
 RT = 64  # rows of the QKV partials (up to four 16-row tiles)
 NG = NKV  # K/V heads: head groups of 8 q heads
 GQ = NQ // NG  # q heads a group
-ASPLITS = 128  # splits a (request, K/V head): one a workgroup of the head
+
+
+def _configured_asplits():
+    value = os.getenv("SGLANG_ERGO_GLOBAL_ATTN_SPLITS", "128")
+    try:
+        splits = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SGLANG_ERGO_GLOBAL_ATTN_SPLITS must be 32, 64, or 128, got {value!r}"
+        ) from exc
+    if splits not in (32, 64, 128):
+        raise ValueError(
+            f"SGLANG_ERGO_GLOBAL_ATTN_SPLITS must be 32, 64, or 128, got {value!r}"
+        )
+    return splits
+
+
+ASPLITS = _configured_asplits()  # splits a (request, K/V head)
 BLOCK_N = 128  # keys a tile
 ROW_WORDS = HEAD // 4  # a 128 B K or V row in LDS
 KV_WORDS = BLOCK_N * ROW_WORDS  # a tile's K (or V)
