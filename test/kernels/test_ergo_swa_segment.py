@@ -66,7 +66,7 @@ if with_moe:
                shared_mid=torch.zeros((rows, 2048), dtype=torch.bfloat16, device=dev), shared_down=sd[:, :2048],
                eps=1e-6)
 S.ergo_lowb_swa_segment(x, wqkv, wo, w, w, 1e-6, k_cache=kc, v_cache=vc, cache_loc=loc, positions=pos,
-                        cos_sin_cache=cs, kv_indices=kvi, kv_indptr=kvp, sm_scale=0.088, ahead=True, front=front,
+                        cos_sin_cache=cs, kv_indices=kvi, kv_indptr=kvp, sm_scale=0.088, ahead=None, front=front,
                         tail=tail, moe=moe)
 torch.cuda.synchronize()
 """

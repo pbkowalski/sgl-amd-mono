@@ -2380,7 +2380,9 @@ def ergo_lowb_swa_segment(
         targs = [tail[kk].data_ptr() for kk in ("shared", "routed", "residual", "shared_norm", "branch_norm",
                                                "branch_coefficient", "residual_coefficient", "next_norm")]  # fmt: skip
     if front is not None:
-        assert ahead, "the front's issue-ahead rides on the segment's"
+        assert ahead or not front["ahead"], (
+            "front issue-ahead requires segment preload-ahead"
+        )
         sh_w = front["shared_up"]
         sh_n = sh_w.shape[0]
         assert sh_w.shape[1] == HID and sh_w.stride(1) == 1 and sh_w.stride(0) == HID
