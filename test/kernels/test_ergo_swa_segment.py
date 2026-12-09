@@ -22,7 +22,7 @@ VGPRS_PER_SIMD = 512  # gfx950: unified VGPR + AGPR file a SIMD lane
 SIMDS = 4
 
 _BUILD = r"""
-import sys, torch
+import os, sys, torch
 from sgl_amd_mono.ergo.gfx950 import swa_segment as S
 nb = int(sys.argv[1])
 with_front = sys.argv[2] in ("1", "2")
@@ -49,7 +49,7 @@ if with_front:
                  next_norm=torch.ones(H, device=dev), eps=1e-12,
                  gate=(torch.randn((256, H), device=dev) * 0.02).to(torch.bfloat16), bias=torch.zeros(256, device=dev),
                  shared_up=(torch.randn((2048, H), device=dev) * 0.02).to(torch.bfloat16), scale=2.83, num_local=64,
-                 ahead=2)
+                 ahead=int(os.getenv("SGLANG_ERGO_FRONT_AHEAD", "2")))
     if nb > 2:  # the wide layout runs the low-batch front: the gate right after the shared-up rows, one allocation
         both = (torch.randn((2048 + 256, H), device=dev) * 0.02).to(torch.bfloat16)
         front.update(sh_whole=True, lowb=True, shared_up=both[:2048], gate=both[2048:])
