@@ -37,6 +37,7 @@ follow the wait.
 """
 
 import functools
+import os
 import struct
 import types
 
@@ -2192,10 +2193,29 @@ def _default_state(device):
     return _DEFAULT[key]
 
 
+def _resolved_qkv_depth(qkv_depth):
+    value = (
+        os.getenv("SGLANG_ERGO_VERIFY_QKV_DEPTH", str(DEPTH))
+        if qkv_depth is None
+        else str(qkv_depth)
+    )
+    try:
+        depth = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SGLANG_ERGO_VERIFY_QKV_DEPTH must be an integer from 1 to 32, got {value!r}"
+        ) from exc
+    if not 1 <= depth <= 32:
+        raise ValueError(
+            f"SGLANG_ERGO_VERIFY_QKV_DEPTH must be an integer from 1 to 32, got {value!r}"
+        )
+    return depth
+
+
 def ergo_lowb_swa_segment(
     x, wqkv, wo, q_weight, k_weight, eps, *, k_cache, v_cache, cache_loc, positions, cos_sin_cache, kv_indptr,
     kv_indices, sm_scale, ahead=True, prof="none", prof_buf=None, aux=None, state=None, layer=0, front=None, tail=None,
-    moe=None, ar=None, qkv_depth=DEPTH, qkv_at="route_sum",
+    moe=None, ar=None, qkv_depth=None, qkv_at="route_sum",
 ):  # fmt: skip
     """q, k, v (bf16), the attention output [T, 2048] and the O projection [T, 8192] of 1 or 2 requests of 7 rows
     (T = 7 bs), K/V stored as E4M3 at the cache rows ``cache_loc``; ``kv_indices``: each request's 511 window keys'
@@ -2242,6 +2262,7 @@ def ergo_lowb_swa_segment(
     there (128 VGPRs a lane), so no weight load follows the x wait. ``qkv_at``: where those steps are issued,
     ``"route_sum"`` before the MoE stages' route sum (without the MoE stages: at the x wait) or ``"wait"`` at the x
     wait."""
+    qkv_depth = _resolved_qkv_depth(qkv_depth)
     rows = x.shape[0]
     bs = kv_indptr.numel() - 1
     assert (
