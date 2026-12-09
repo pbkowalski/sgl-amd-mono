@@ -48,7 +48,7 @@ ONE_KEY = 0x3F800000  # fp32 bits of 1.0: probabilities' keys lie in [0, ONE_KEY
 assert CHUNK == 4 * BLOCK  # an item's chunk is four blocks, loaded together
 WORLD = 4
 MAX_BS = 8  # requests (7 rows each)
-SLOTS = 7
+SLOTS = 7  # maximum supported slots
 MAX_ROWS = MAX_BS * SLOTS
 MAX_DRAFT = MAX_BS * (SLOTS - 1)
 GMAX = 512  # workgroups a rank: two a CU (the kernel fits two of 4 waves a CU in registers)
@@ -746,6 +746,10 @@ class AcceptExchange:
         return int(words[2 * self.layout["error"]].item())
 
 
+def _check_shape(slots, num_rows, bs):
+    assert 2 <= slots <= SLOTS and num_rows == bs * slots and bs <= MAX_BS
+
+
 def sharded_sampling_accept(
     *,
     exchange: AcceptExchange,
@@ -771,7 +775,7 @@ def sharded_sampling_accept(
     vr = exchange.vranks
     num_rows = target_logits.shape[0]
     gamma = slots - 1
-    assert slots == SLOTS and num_rows == bs * slots and bs <= MAX_BS
+    _check_shape(slots, num_rows, bs)
     assert (
         target_logits.shape[1] == (vocab if vr > 1 else w)
         and target_logits.stride(1) == 1
