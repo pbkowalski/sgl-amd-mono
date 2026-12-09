@@ -48,7 +48,7 @@ ONE_KEY = 0x3F800000  # fp32 bits of 1.0: probabilities' keys lie in [0, ONE_KEY
 assert CHUNK == 4 * BLOCK  # an item's chunk is four blocks, loaded together
 WORLD = 4
 MAX_BS = 8  # requests (7 rows each)
-SLOTS = 7  # maximum supported slots
+SLOTS = 9  # maximum supported slots
 MAX_ROWS = MAX_BS * SLOTS
 MAX_DRAFT = MAX_BS * (SLOTS - 1)
 GMAX = 512  # workgroups a rank: two a CU (the kernel fits two of 4 waves a CU in registers)
