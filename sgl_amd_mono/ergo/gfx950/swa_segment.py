@@ -145,6 +145,14 @@ W_X, W_KV_QKV, W_Q_QKV, W_Q_KV, W_O, W_N_O, W_F_N, W_O_KV, W_XR, W_M = (
     S_ROUTE,
     S_SEL,
 ) = range(1, 16)
+AUX_DETAIL_SLOTS = 8
+AUX_STAGE_BEGIN = 8
+AUX_STAGE_END = 24
+AUX_WAIT_BEGIN = 40
+AUX_WAIT_END = 56
+AUX_KERNEL_BEGIN = 72
+AUX_KERNEL_END = 73
+AUX_SLOTS = 74
 FRONT_THREADS = THREADS  # the MoE front's items run on the whole workgroup
 FRONT_PRE = 4  # the launch's own front: K splits (of 8) a head workgroup issues before its block norm, the rest after it
 X_COPIES = 1  # copies of the block norm's FFN input rows: workgroup w's front reads copy w % X_COPIES
@@ -703,7 +711,7 @@ def _build(
         f"ergo_lowb_swa_seg_p{int(pos64)}{int(loc64)}_a{int(ahead)}_b{nb}{fsuf}{'_t' if tail else ''}"
         f"{'_m' if moe else ''}{'l' if moe == 'logits' else ''}{'_ar' if ar else ''}_q{qkv_depth}{'' if qkv_at == 'route_sum' else '_' + qkv_at}_{prof}"
     )
-    if prof != "none":
+    if prof not in ("none", "aux"):
         import mkprof_flydsl as mk  # noqa: F401  (toolkit measure/profiler on sys.path)
 
     @fx.struct
@@ -808,23 +816,35 @@ def _build(
             buf[i] = v
 
         pf = None
-        if fx.const_expr(prof != "none"):
+        if fx.const_expr(prof not in ("none", "aux")):
             pf = mk.Profiler(prof_buf, enabled=(prof == "on"), allocator=alloc)
-        r_aux = _rsrc(aux, GRID * 8 * 8)
+        r_aux = _rsrc(aux, GRID * AUX_SLOTS * 8)
 
         def aux_stamp(slot, w):
-            if fx.const_expr(prof == "on"):
+            if fx.const_expr(prof in ("on", "aux")):
                 t = _asm_i64("s_memrealtime $0\ns_waitcnt lgkmcnt(0)")
                 bo.buffer_store(
-                    t, r_aux, wg * 8 + slot, mask=(wave == _i32(w)) & (lane == _i32(0))
+                    t,
+                    r_aux,
+                    wg * AUX_SLOTS + slot,
+                    mask=(wave == _i32(w)) & (lane == _i32(0)),
                 )
 
         def stamp(kind, stage, dep=63):
-            if fx.const_expr(prof != "none"):
+            if fx.const_expr(prof == "aux"):
+                base = {
+                    "stage_begin": AUX_STAGE_BEGIN,
+                    "stage_end": AUX_STAGE_END,
+                    "wait_begin": AUX_WAIT_BEGIN,
+                    "wait_end": AUX_WAIT_END,
+                }[kind]
+                aux_stamp(base + stage, 0)
+            if fx.const_expr(prof not in ("none", "aux")):
                 getattr(pf, kind)(stage, dep) if kind.startswith("wait") else getattr(
                     pf, kind
                 )(stage)
 
+        aux_stamp(AUX_KERNEL_BEGIN, 0)
         arc = None
         if fx.const_expr(ar):
             _ = ar_src
@@ -2088,7 +2108,10 @@ def _build(
             mask=tid == _i32(0),
             cache_modifier=sy.CM_DEV,
         )
-        if fx.const_expr(prof != "none"):
+        if fx.const_expr(prof == "aux"):
+            rocdl.s_waitcnt(0)
+            aux_stamp(AUX_KERNEL_END, 0)
+        if fx.const_expr(prof not in ("none", "aux")):
             pf.finish()
 
     @flyc.jit

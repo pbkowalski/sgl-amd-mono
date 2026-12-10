@@ -119,7 +119,14 @@ SENT = -1  # an unwritten partial or attention slot (0xFFFFFFFF: a NaN no fp32 o
 P_BIAS = 8.0  # P = 2^(s C - r C + 8) <= 256 < 448 (E4M3 max), r the state's reference
 REF_SPAN = 24.0  # the reference stays within this (base 2) of the running max: up-scales <= 2^24
 LDS_MAX_WORDS = (LDS_BYTES_PER_CU - 2048) // 4
-AUX_SLOTS = 128  # mkprof builds' aux stamps a workgroup: 1-7 stage points, 8 + 4 k + i the split loop's phases  # leaves room for mkprof's LDS records
+DETAIL_AUX_SLOTS = 128
+AUX_STAGE_BEGIN = 128
+AUX_STAGE_END = 136
+AUX_WAIT_BEGIN = 144
+AUX_WAIT_END = 152
+AUX_KERNEL_BEGIN = 158
+AUX_KERNEL_END = 159
+AUX_SLOTS = 160
 # box lines a workgroup: QKV words (256), head words (20); the x words are the shared state's
 L_QKV, L_HEAD = 0, 16
 LINES = 18
@@ -474,12 +481,12 @@ def global_attn_stage(
                                aux=ir.IntegerAttr.get(T.i32, 2), alias_scopes=dma_as)  # fmt: skip
 
     pf = None
-    if fx.const_expr(prof != "none" and stamp_cb is None):
+    if fx.const_expr(prof not in ("none", "aux") and stamp_cb is None):
         pf = _mkprof().Profiler(prof_buf, enabled=(prof == "on"), allocator=alloc)
     r_aux = _rsrc(aux, GRID * AUX_SLOTS * 8)
 
     def aux_stamp(slot, w):
-        if fx.const_expr(prof == "on"):
+        if fx.const_expr(prof in ("on", "aux")):
             t = _asm_i64("s_memrealtime $0\ns_waitcnt lgkmcnt(0)")
             bo.buffer_store(
                 t,
@@ -489,13 +496,23 @@ def global_attn_stage(
             )
 
     def stamp(kind, stage, dep=63):
+        if fx.const_expr(prof == "aux" and stamp_cb is None):
+            base = {
+                "stage_begin": AUX_STAGE_BEGIN,
+                "stage_end": AUX_STAGE_END,
+                "wait_begin": AUX_WAIT_BEGIN,
+                "wait_end": AUX_WAIT_END,
+            }[kind]
+            aux_stamp(base + stage, 0)
         if fx.const_expr(prof != "none" and stamp_cb is not None):
             stamp_cb(kind, stage, dep)
-        if fx.const_expr(prof != "none" and stamp_cb is None):
+        if fx.const_expr(prof not in ("none", "aux") and stamp_cb is None):
             getattr(pf, kind)(stage, dep) if kind.startswith("wait") else getattr(
                 pf, kind
             )(stage)
 
+    if fx.const_expr(stamp_cb is None):
+        aux_stamp(AUX_KERNEL_BEGIN, 0)
     par = apar  # this launch's copy of the attention rows
     r_bx = _rsrc(box, GRID * LINES * sy.BOX_LINE)
 
@@ -1131,7 +1148,7 @@ def global_attn_stage(
             vm_wait_for(("dma", k), ("rows", k + 3))
         else:
             vm_wait_for(("dma", k))
-        if fx.const_expr(8 + 4 * k + 1 < AUX_SLOTS):
+        if fx.const_expr(8 + 4 * k + 1 < DETAIL_AUX_SLOTS):
             aux_stamp(8 + 4 * k, 0)
             aux_stamp(8 + 4 * k + 1, 4)
         lds_barrier()
@@ -1159,8 +1176,8 @@ def global_attn_stage(
         for h in range_constexpr(2):
             k = kk + h
             vm_wait(1 + 2 * 16 // 8 + 2 * 16 // 8)
-            aux_stamp(fx.min(8 + 4 * k, _i32(AUX_SLOTS - 2)), 0)
-            aux_stamp(fx.min(8 + 4 * k + 1, _i32(AUX_SLOTS - 1)), 4)
+            aux_stamp(fx.min(8 + 4 * k, _i32(DETAIL_AUX_SLOTS - 2)), 0)
+            aux_stamp(fx.min(8 + 4 * k + 1, _i32(DETAIL_AUX_SLOTS - 1)), 4)
             lds_barrier()
             rows_stage(k + 5, (k + 5) % RSLOTS)
             dma_tile((k + 3) % NSLOTS, rows_read((k + 3) % RSLOTS, 8, 0), 8, 0)
@@ -1597,7 +1614,10 @@ def global_attn_stage(
                         cache_modifier=sy.CM_DEV)  # fmt: skip
     else:
         on_o()
-    if fx.const_expr(prof != "none" and stamp_cb is None):
+    if fx.const_expr(prof == "aux" and stamp_cb is None):
+        rocdl.s_waitcnt(0)
+        aux_stamp(AUX_KERNEL_END, 0)
+    if fx.const_expr(prof not in ("none", "aux") and stamp_cb is None):
         pf.finish()
 
 
@@ -1964,17 +1984,37 @@ def _build_layer(gcfg: GlobalConfig, fkey, ar: bool, moe=None):
         smem = alloc.allocate(Lds).peek()
         buf = smem.buf.ptr
         pf = None
-        if fx.const_expr(gcfg.prof != "none"):
+        if fx.const_expr(gcfg.prof not in ("none", "aux")):
             pf = _mkprof().Profiler(
                 prof_buf, enabled=(gcfg.prof == "on"), allocator=alloc
             )
+        r_aux = _rsrc(aux, GRID * AUX_SLOTS * 8)
+
+        def aux_stamp_outer(slot):
+            if fx.const_expr(gcfg.prof == "aux"):
+                t = _asm_i64("s_memrealtime $0\ns_waitcnt lgkmcnt(0)")
+                bo.buffer_store(
+                    t,
+                    r_aux,
+                    wg * AUX_SLOTS + slot,
+                    mask=(wave == _i32(0)) & (lane == _i32(0)),
+                )
 
         def stamp(kind, stage, dep=63):
-            if fx.const_expr(gcfg.prof != "none"):
+            if fx.const_expr(gcfg.prof == "aux"):
+                base = {
+                    "stage_begin": AUX_STAGE_BEGIN,
+                    "stage_end": AUX_STAGE_END,
+                    "wait_begin": AUX_WAIT_BEGIN,
+                    "wait_end": AUX_WAIT_END,
+                }[kind]
+                aux_stamp_outer(base + stage)
+            if fx.const_expr(gcfg.prof not in ("none", "aux")):
                 getattr(pf, kind)(stage, dep) if kind.startswith("wait") else getattr(
                     pf, kind
                 )(stage)
 
+        aux_stamp_outer(AUX_KERNEL_BEGIN)
         arc = None
         if fx.const_expr(ar):
             arc = ars.ArStageCtx(ar_peers, ar_epoch, ar_slot, ar_rank, nb * L_EXT)
@@ -2130,7 +2170,10 @@ def _build_layer(gcfg: GlobalConfig, fkey, ar: bool, moe=None):
         stamp("stage_begin", S_F)
         LY.front_lowb_run(lc, fw)
         stamp("stage_end", S_F)
-        if fx.const_expr(gcfg.prof != "none"):
+        if fx.const_expr(gcfg.prof == "aux"):
+            rocdl.s_waitcnt(0)
+            aux_stamp_outer(AUX_KERNEL_END)
+        if fx.const_expr(gcfg.prof not in ("none", "aux")):
             pf.finish()
 
     @flyc.jit

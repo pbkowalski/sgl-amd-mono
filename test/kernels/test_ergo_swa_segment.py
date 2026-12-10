@@ -22,7 +22,7 @@ VGPRS_PER_SIMD = 512  # gfx950: unified VGPR + AGPR file a SIMD lane
 SIMDS = 4
 
 _BUILD = r"""
-import sys, torch
+import os, sys, torch
 from sgl_amd_mono.ergo.gfx950 import swa_segment as S
 nb = int(sys.argv[1])
 with_front = sys.argv[2] in ("1", "2")
@@ -65,18 +65,28 @@ if with_moe:
                weights=torch.zeros((rows, 8), device=dev), norm_scale=torch.ones((64, H), device=dev),
                shared_mid=torch.zeros((rows, 2048), dtype=torch.bfloat16, device=dev), shared_down=sd[:, :2048],
                eps=1e-6)
+prof = os.getenv("SGLANG_ERGO_STAGE_PROFILE_MODE", "none")
+aux = torch.zeros((S.GRID, S.AUX_SLOTS), dtype=torch.int64, device=dev) if prof == "aux" else None
 S.ergo_lowb_swa_segment(x, wqkv, wo, w, w, 1e-6, k_cache=kc, v_cache=vc, cache_loc=loc, positions=pos,
                         cos_sin_cache=cs, kv_indices=kvi, kv_indptr=kvp, sm_scale=0.088, ahead=True, front=front,
-                        tail=tail, moe=moe)
+                        tail=tail, moe=moe, prof=prof, aux=aux)
 torch.cuda.synchronize()
+if prof == "aux":
+    assert torch.all(aux[:, S.AUX_KERNEL_BEGIN] > 0)
+    assert torch.all(aux[:, S.AUX_KERNEL_END] > aux[:, S.AUX_KERNEL_BEGIN])
 """
 
 
-def _code_object_resources(nb, front, moe=False):
+def _code_object_resources(nb, front, moe=False, profile=False):
     """(LDS bytes, VGPRs a lane) of the (B) build for ``nb`` requests (``front``: run on through the MoE front;
     ``moe``: and start with the wide layout's MoE tail), from its final ISA."""
     with tempfile.TemporaryDirectory() as d:
-        env = dict(os.environ, FLYDSL_DUMP_IR="1", FLYDSL_DUMP_DIR=d)
+        env = dict(
+            os.environ,
+            FLYDSL_DUMP_IR="1",
+            FLYDSL_DUMP_DIR=d,
+            SGLANG_ERGO_STAGE_PROFILE_MODE="aux" if profile else "none",
+        )
         subprocess.run([sys.executable, "-c", _BUILD, str(nb), "2" if moe else str(int(front))], env=env, check=True,
                        capture_output=True)  # fmt: skip
         isa = None
@@ -144,13 +154,17 @@ class TestErgoLowbSwaSegmentResidency(unittest.TestCase):
                 f"scratch {scratch} B, grid {S.GRID} = {cus} CUs x 1"
             )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a gfx950 GPU")
+    def test_aux_profile_writes_launch_timestamps(self):
+        _code_object_resources(1, True, moe=True, profile=True)
+
 
 if __name__ == "__main__":
     unittest.main()
 
 
 _BUILD_GLOBAL = r"""
-import sys, torch
+import os, sys, torch
 from sgl_amd_mono.ergo.gfx950 import global_segment as G
 nb = int(sys.argv[1])
 ctx = 180000
@@ -166,9 +180,14 @@ vc = torch.zeros((slots, G.KV_SIZE), dtype=torch.uint8, device=dev)
 loc = torch.arange(nb * ctx, nb * ctx + rows, device=dev, dtype=torch.int64)
 kvi = torch.arange(nb * ctx, device=dev, dtype=torch.int64)
 kvp = (torch.arange(nb + 1, device=dev) * ctx).to(torch.int32)
+prof = os.getenv("SGLANG_ERGO_STAGE_PROFILE_MODE", "none")
+aux = torch.zeros((G.GRID, G.AUX_SLOTS), dtype=torch.int64, device=dev) if prof == "aux" else None
 G.ergo_lowb_global_segment(x, wqkv, wo, w, w, 1e-6, k_cache=kc, v_cache=vc, cache_loc=loc, kv_indptr=kvp,
-                           kv_indices=kvi, sm_scale=0.088)
+                           kv_indices=kvi, sm_scale=0.088, prof=prof, aux=aux)
 torch.cuda.synchronize()
+if prof == "aux":
+    assert torch.all(aux[:, G.AUX_KERNEL_BEGIN] > 0)
+    assert torch.all(aux[:, G.AUX_KERNEL_END] > aux[:, G.AUX_KERNEL_BEGIN])
 """
 
 
@@ -219,6 +238,16 @@ class TestErgoLowbGlobalSegmentResidency(unittest.TestCase):
             print(
                 f"global rows {7 * nb}: LDS {lds} B, VGPR {vgpr}, scratch {scratch} B, grid {G.GRID} = {cus} CUs x 1"
             )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a gfx950 GPU")
+    def test_aux_profile_writes_launch_timestamps(self):
+        env = dict(os.environ, SGLANG_ERGO_STAGE_PROFILE_MODE="aux")
+        subprocess.run(
+            [sys.executable, "-c", _BUILD_GLOBAL, "1"],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
 
 
 class TestErgoLowbGlobalSegmentWindow(unittest.TestCase):
