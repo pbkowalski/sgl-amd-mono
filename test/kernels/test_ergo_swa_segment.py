@@ -156,7 +156,7 @@ class TestErgoLowbSwaSegmentResidency(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a gfx950 GPU")
     def test_aux_profile_writes_launch_timestamps(self):
-        _code_object_resources(1, True, moe=True, profile=True)
+        _code_object_resources(1, True, profile=True)
 
 
 if __name__ == "__main__":
