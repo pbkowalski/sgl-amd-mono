@@ -87,7 +87,9 @@ BLOCK_N = 64
 RAIL_MAX = BLOCK_N * ATT_SPLITS  # 512 keys: a window sub-pool's rail at most
 O_TILES = HID // TILE  # 512
 O_K = Q_SIZE  # 2048
-O_HALF = O_K // 2
+O_PARTS = 4
+O_PART = O_K // O_PARTS
+O_TILES_PER_WG = WAVES // O_PARTS
 AWAIT_LINES = 5  # box lines one scalar poll loads at most (16 SGPRs a line)
 O_GROUP = 2  # row tiles of attention rows O holds in LDS at a time (its row tiles run in groups of these)
 DEPTH = 16
@@ -183,9 +185,8 @@ def heads_sum(nb):
 
 
 def o_rounds(nb):
-    """Rounds of O tiles: an O workgroup takes 3 tiles a round (waves 1-6, two K halves each), so past 5 requests
-    (fewer than 171 O workgroups) a second round's weights load once the first round's chains are done."""
-    return -(-O_TILES // (3 * (GRID - len(head_ctas(nb)))))
+    """Rounds of O tiles: an O workgroup takes two tiles a round, with four K quarters a tile."""
+    return -(-O_TILES // (O_TILES_PER_WG * (GRID - len(head_ctas(nb)))))
 
 
 def row_lines(line, n):
@@ -644,10 +645,11 @@ def _build(
     nrt = row_tiles(nb)
     x_total = nrt * TILE * (ks // 8)
     x_pieces = x_total // THREADS
-    # O's attention rows (a 16-row tile each) and its K halves' slots; QKV's x rows and weight staging
+    # O's attention rows and K-quarter partials; QKV's x rows and weight staging
     lds_words = max(
         LDS_WORDS,
-        min(nrt, O_GROUP) * TILE * AROW + 3 * nrt * 256,
+        min(nrt, O_GROUP) * TILE * AROW
+        + O_TILES_PER_WG * (O_PARTS - 1) * nrt * 256,
         nrt * TILE * XROW + QKV_WAVES * stage_bufs(nb) * TILE * WROW,
     )
     if ar:
@@ -1240,18 +1242,20 @@ def _build(
         for c, _, _ in heads:
             below = below + (wg > _i32(c)).select(_i32(1), _i32(0))
         rank = wg - below  # among the O workgroups
-        o_i = (wave - 1) // 2  # this wave's O tile slot and K half
-        o_half = (wave - 1) % 2
+        o_i = wave // O_PARTS  # this wave's O tile slot and K quarter
+        o_part = wave % O_PARTS
 
         def o_tile_of(r):
-            """This wave's O tile in round r (tile slots 3 r .. 3 r + 2 of the workgroup)."""
-            return rank + (o_i + 3 * r) * n_o if r else rank + o_i * n_o
+            """This wave's O tile in round r."""
+            return (
+                rank + (o_i + O_TILES_PER_WG * r) * n_o
+                if r
+                else rank + o_i * n_o
+            )
 
         def o_wave_of(r):
             return (
                 (is_cons == _i32(0))
-                & (wave >= _i32(1))
-                & (wave <= _i32(6))
                 & (o_tile_of(r) < O_TILES)
             )
 
@@ -1262,16 +1266,18 @@ def _build(
         def o_load(i, r=0):
             otile = o_tile if r == 0 else o_tile_of(r)
             wo_off = (
-                (otile * TILE + r16) * (O_K // 2) + o_half * (O_HALF // 2) + grp * 4
+                (otile * TILE + r16) * (O_K // 2)
+                + o_part * (O_PART // 2)
+                + grp * 4
             )
             return fx.Vector(bo.buffer_load(r_wo, wo_off + i * 16, vec_width=4, dtype=T.i32,
                                             mask=o_wave if r == 0 else o_wave_of(r),
                                             cache_modifier=CM_STREAM))  # fmt: skip
 
-        ov = [None] * (O_HALF // 32)
+        ov = [None] * (O_PART // 32)
         if fx.const_expr(ahead):
             stamp("stage_begin", S_O)
-            for i in range_constexpr(O_HALF // 32):
+            for i in range_constexpr(O_PART // 32):
                 ov[i] = o_load(i)
 
         lane16 = lane % 16
@@ -1952,20 +1958,23 @@ def _build(
             stamp("wait_end", S_O, S_ATT)
             if fx.const_expr(not ahead):
                 stamp("stage_begin", S_O)
-                for i in range_constexpr(O_HALF // 32):
+                for i in range_constexpr(O_PART // 32):
                     ovl[i] = o_load(i)
             # the attention rows into LDS, [16 a row tile][1028] dwords of bf16 pairs, ``O_GROUP`` row tiles at a time
             # (the weights stay in registers across the groups)
             r_att = _rsrc(att, rows * Q_SIZE * 2)
             og = min(nrt, O_GROUP)
 
-            def slot(rt):
-                return buf + (og * TILE * AROW + (o_i * nrt + rt) * 256)
+            def slot(part, rt):
+                return buf + (
+                    og * TILE * AROW
+                    + ((o_i * (O_PARTS - 1) + part) * nrt + rt) * 256
+                )
 
-            def chain(acc, half, rt):
+            def chain(acc, part, rt):
                 lr = rt % og  # the row tile's place in its group's LDS rows
-                for i in range_constexpr(O_HALF // 32):
-                    bi = fx.Vector(fx.ptr_load(buf + ((lr * TILE + r16) * AROW + half * (O_HALF // 2) + i * 16 + grp * 4),
+                for i in range_constexpr(O_PART // 32):
+                    bi = fx.Vector(fx.ptr_load(buf + ((lr * TILE + r16) * AROW + part * (O_PART // 2) + i * 16 + grp * 4),
                                                result_type=fx.Vector.make_type(4, fx.Int32)))  # fmt: skip
                     acc = fx.Vector(rocdl.mfma_f32_16x16x32_bf16(
                         T.f32x4, [_to_raw(ovl[i].bitcast(fx.BFloat16)), _to_raw(bi.bitcast(fx.BFloat16)), _to_raw(acc),
@@ -1980,7 +1989,7 @@ def _build(
                     # the next round's weights once the last round's chains are done (a compiler memory barrier: the
                     # loads may not rise above it, so the two rounds' weights are never live at once)
                     llvm.InlineAsmOp(None, [], "", "~{memory}", has_side_effects=True)
-                    for i in range_constexpr(O_HALF // 32):
+                    for i in range_constexpr(O_PART // 32):
                         ovl[i] = o_load(i, orr)
                 for g0 in range_constexpr(0, nrt, og):
                     g1 = min(nrt, g0 + og)
@@ -2002,26 +2011,32 @@ def _build(
                     if ow:
                         for rt in range_constexpr(g0, g1):
                             acc_h[rt - g0] = chain(
-                                fx.full(4, 0.0, fx.Float32), o_half, rt
+                                fx.full(4, 0.0, fx.Float32), o_part, rt
                             )
-                    if ow & (o_half == _i32(0)):
+                    if ow & (o_part < _i32(O_PARTS - 1)):
                         for rt in range_constexpr(g0, g1):
                             fx.ptr_store(
-                                acc_h[rt - g0].bitcast(fx.Int32), slot(rt) + lane * 4
+                                acc_h[rt - g0].bitcast(fx.Int32),
+                                slot(o_part, rt) + lane * 4,
                             )
                     gpu.barrier()
                     if fx.const_expr(g0 == 0):
                         aux_stamp(2, 1)
-                    if ow & (o_half == _i32(1)):
+                    if ow & (o_part == _i32(O_PARTS - 1)):
                         for rt in range_constexpr(g0, g1):
-                            acc0 = fx.Vector(
-                                fx.ptr_load(
-                                    slot(rt) + lane * 4,
-                                    result_type=fx.Vector.make_type(4, fx.Int32),
-                                )
-                            ).bitcast(fx.Float32)
+                            partials = [
+                                fx.Vector(
+                                    fx.ptr_load(
+                                        slot(part, rt) + lane * 4,
+                                        result_type=fx.Vector.make_type(4, fx.Int32),
+                                    )
+                                ).bitcast(fx.Float32)
+                                for part in range_constexpr(O_PARTS - 1)
+                            ]
+                            partials.append(acc_h[rt - g0])
                             acc1 = [
-                                _f32(acc0[c]) + _f32(acc_h[rt - g0][c])
+                                (_f32(partials[0][c]) + _f32(partials[1][c]))
+                                + (_f32(partials[2][c]) + _f32(partials[3][c]))
                                 for c in range(4)
                             ]
                             packed = (
